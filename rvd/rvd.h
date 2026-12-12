@@ -13,6 +13,7 @@
 #include <stdio.h>
 
 #include "rvd_ivs_raw.h"
+#include "rvd_motion_map.h"
 
 #include "rvd_osd_pos.h"
 
@@ -219,6 +220,24 @@ struct rvd_state {
 	rss_ivs_detect_result_t ivs_detections; /* latest persondet results */
 	int ivs_w, ivs_h; /* the frame detections are in; under ivs_det_lock */
 	pthread_mutex_t ivs_det_lock;		/* protects ivs_detections */
+
+	/* ISP motion map (rvd_motion_map_thread.c) */
+	struct {
+		pthread_t tid;
+		_Atomic bool active;
+		_Atomic unsigned frame_seq; /* bumped per stream1 frame: the read clock */
+		int hold_ms, delay_ms;
+		pthread_mutex_t lock; /* protects everything below */
+		rvd_mm_params_t params;
+		rss_isp_motion_map_info_t info;
+		uint8_t *map; /* last map read, info.cols * info.rows; NULL until running */
+		rvd_mm_box_t box[RVD_MM_MAX_BOXES];
+		int count, moving, out_w, out_h;
+		bool motion;
+		int64_t update_ts, motion_ts;
+		unsigned reads, updates; /* since the last motion-map-stats */
+		int64_t busy_us, stats_ts;
+	} mm;
 	/* save raw on the JZDL thread's channel: that thread owns the channel's
 	 * frame depth, so it copies one frame for the requester (rvd_ivs_grab_raw) */
 	rvd_ivs_raw_t ivs_raw;
@@ -294,5 +313,9 @@ void *rvd_ivs_thread(void *arg);
 bool rvd_ivs_owns_fs(rvd_state_t *st, int fs_chn);
 int rvd_ivs_grab_raw(rvd_state_t *st, uint8_t *buf, size_t cap, uint32_t *size, uint32_t *w,
 		     uint32_t *h, int timeout_ms);
+
+/* rvd_motion_map_thread.c */
+int rvd_motion_map_init(rvd_state_t *st);
+void *rvd_motion_map_thread(void *arg);
 
 #endif /* RVD_H */

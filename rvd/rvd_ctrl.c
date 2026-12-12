@@ -1355,6 +1355,97 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 
 /* ── IVS commands ── */
 
+/* motion-map-status: motion, boxes (stream1 pixels) and the moving-block mask
+ * (base64, rvd_motion_map_mask_b64) -- small enough for raptorctl.
+ * motion-map: the same plus the raw map as hex (one byte per block).
+ * motion-map-set: threshold / min_blocks / gap / delay_ms at runtime.
+ * motion-map-stats: reads, map changes and thread CPU since the last call. */
+static int handle_motion_map_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st, char *resp,
+				 int resp_size)
+{
+	if (strncmp(cmd, "motion-map", 10) != 0)
+		return 0;
+	if (!atomic_load(&st->mm.active))
+		return rss_ctrl_resp_error(resp, resp_size, "motion_map not running");
+	int64_t now = rss_timestamp_us();
+	cJSON *r = cJSON_CreateObject();
+	cJSON_AddStringToObject(r, "status", "ok");
+	pthread_mutex_lock(&st->mm.lock);
+
+	if (strcmp(cmd, "motion-map-set") == 0 || strcmp(cmd, "motion-map-stats") == 0) {
+		int v;
+		if (rss_json_get_int(cmd_json, "threshold", &v) == 0 && v >= 1 && v <= 256)
+			st->mm.params.threshold = v;
+		if (rss_json_get_int(cmd_json, "min_blocks", &v) == 0 && v >= 1)
+			st->mm.params.min_blocks = v;
+		if (rss_json_get_int(cmd_json, "gap", &v) == 0 && v >= 0 && v <= 4)
+			st->mm.params.gap = v;
+		if (rss_json_get_int(cmd_json, "delay_ms", &v) == 0 && v >= 0 && v < 200)
+			st->mm.delay_ms = v;
+		cJSON_AddNumberToObject(r, "threshold", st->mm.params.threshold);
+		cJSON_AddNumberToObject(r, "min_blocks", st->mm.params.min_blocks);
+		cJSON_AddNumberToObject(r, "gap", st->mm.params.gap);
+		cJSON_AddNumberToObject(r, "delay_ms", st->mm.delay_ms);
+		if (cmd[11] == 's' && cmd[12] == 't') {
+			double sec = st->mm.stats_ts ? (now - st->mm.stats_ts) / 1e6 : 0;
+			cJSON_AddNumberToObject(r, "seconds", sec);
+			cJSON_AddNumberToObject(r, "reads", st->mm.reads);
+			cJSON_AddNumberToObject(r, "updates", st->mm.updates);
+			cJSON_AddNumberToObject(r, "cpu_pct",
+						sec > 0 ? st->mm.busy_us / 1e4 / sec : 0);
+			st->mm.reads = st->mm.updates = 0;
+			st->mm.busy_us = 0;
+			st->mm.stats_ts = now;
+		}
+	} else if (strcmp(cmd, "motion-map-status") == 0 || strcmp(cmd, "motion-map") == 0) {
+		rss_isp_motion_map_info_t in = st->mm.info;
+		cJSON_AddBoolToObject(r, "motion", st->mm.motion);
+		cJSON_AddNumberToObject(r, "moving", st->mm.moving);
+		cJSON_AddNumberToObject(r, "timestamp", (double)st->mm.update_ts);
+		cJSON_AddNumberToObject(r, "cols", in.cols);
+		cJSON_AddNumberToObject(r, "rows", in.rows);
+		cJSON_AddNumberToObject(r, "w", st->mm.out_w);
+		cJSON_AddNumberToObject(r, "h", st->mm.out_h);
+		cJSON *arr = cJSON_AddArrayToObject(r, "boxes");
+		for (int i = 0; i < st->mm.count; i++) {
+			cJSON *b = cJSON_CreateObject();
+			cJSON_AddNumberToObject(b, "x0", st->mm.box[i].x0);
+			cJSON_AddNumberToObject(b, "y0", st->mm.box[i].y0);
+			cJSON_AddNumberToObject(b, "x1", st->mm.box[i].x1);
+			cJSON_AddNumberToObject(b, "y1", st->mm.box[i].y1);
+			cJSON_AddNumberToObject(b, "blocks", st->mm.box[i].blocks);
+			cJSON_AddItemToArray(arr, b);
+		}
+		int n = in.cols * in.rows;
+		if (st->mm.map && n > 0) {
+			char mask[RVD_MM_MAX_CELLS / 6 + 64];
+			if (rvd_motion_map_mask_b64(st->mm.map, in.cols, in.rows,
+						    st->mm.params.threshold, mask,
+						    sizeof(mask)) > 0)
+				cJSON_AddStringToObject(r, "mask", mask);
+			if (cmd[10] == '\0') {
+				char *hex = malloc((size_t)n * 2 + 1);
+				if (hex) {
+					static const char hx[] = "0123456789abcdef";
+					for (int i = 0; i < n; i++) {
+						hex[2 * i] = hx[st->mm.map[i] >> 4];
+						hex[2 * i + 1] = hx[st->mm.map[i] & 15];
+					}
+					hex[2 * n] = '\0';
+					cJSON_AddStringToObject(r, "map", hex);
+					free(hex);
+				}
+			}
+		}
+	} else {
+		pthread_mutex_unlock(&st->mm.lock);
+		cJSON_Delete(r);
+		return 0;
+	}
+	pthread_mutex_unlock(&st->mm.lock);
+	return rss_ctrl_resp_json(resp, resp_size, r);
+}
+
 static int handle_ivs_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st, char *resp,
 			  int resp_size)
 {
@@ -2777,6 +2868,8 @@ int rvd_ctrl_handler(const char *cmd_json, char *resp_buf, int resp_buf_size, vo
 	if ((len = handle_encoder_advanced_cmd(cmd, cmd_json, st, resp_buf, resp_buf_size)) > 0)
 		return len;
 	if ((len = handle_isp_cmd(cmd, cmd_json, st, resp_buf, resp_buf_size)) > 0)
+		return len;
+	if ((len = handle_motion_map_cmd(cmd, cmd_json, st, resp_buf, resp_buf_size)) > 0)
 		return len;
 	if ((len = handle_ivs_cmd(cmd, cmd_json, st, resp_buf, resp_buf_size)) > 0)
 		return len;

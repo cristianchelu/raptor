@@ -281,6 +281,8 @@ void *rvd_encoder_thread(void *arg)
 				 ret);
 			continue;
 		}
+		if (idx == 1)
+			atomic_fetch_add(&st->mm.frame_seq, 1); /* rvd_motion_map_thread clock */
 
 		/* The ISP feeds the encoder BT.601 full-range YUV, but the
 		 * SPS VUI the encoder writes declares limited-range BT.709,
@@ -545,6 +547,19 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 		pthread_attr_destroy(&ivs_attr);
 	}
 
+	/* ISP motion map reader (beside any [motion] algorithm) */
+	if (rvd_motion_map_init(st) == RSS_OK) {
+		pthread_attr_t mm_attr;
+		pthread_attr_init(&mm_attr);
+		pthread_attr_setstacksize(&mm_attr, 64 * 1024);
+		if (pthread_create(&st->mm.tid, &mm_attr, rvd_motion_map_thread, st) != 0) {
+			RSS_ERROR("motion_map thread create failed");
+			st->mm.tid = 0;
+			atomic_store(&st->mm.active, false);
+		}
+		pthread_attr_destroy(&mm_attr);
+	}
+
 	/* Main thread: handle control socket */
 	int epoll_fd = epoll_create1(EPOLL_CLOEXEC);
 	if (epoll_fd < 0)
@@ -641,6 +656,12 @@ void rvd_frame_loop(rvd_state_t *st, volatile sig_atomic_t *running)
 	if (st->ivs_tid) {
 		pthread_join(st->ivs_tid, NULL);
 		st->ivs_tid = 0;
+	}
+
+	if (st->mm.tid) {
+		atomic_store(&st->mm.active, false);
+		pthread_join(st->mm.tid, NULL);
+		st->mm.tid = 0;
 	}
 
 	if (epoll_fd >= 0)
