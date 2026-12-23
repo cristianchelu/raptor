@@ -187,7 +187,8 @@ LDFLAGS_HAL := $(LDFLAGS_SYSROOT) $(SHIM_LIB) -limp -lalog -lpthread -lrt -lm -l
 endif
 
 # IVS detection libs. JZDL_LIBS= (empty) when the hal runs JZDL models itself
-# (raptor-hal built with OJZDL=1): no libjzdl.m.so, no libstdc++.
+# (raptor-hal built with OJZDL=1, or OJZDL=1 OGX=1 for .ogx models too): no
+# libjzdl.m.so, no libstdc++.
 JZDL_LIBS ?= -ljzdl.m $(LINK_STDCXX)
 ifeq ($(IVS_DETECT),1)
 CFLAGS += -DIVS_DETECT
