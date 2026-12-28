@@ -1,22 +1,26 @@
 /*
  * rvd_motion_map_thread.c -- motion from the ISP's own per-block motion map
  *
- * On the T31 the ISP's 3D noise reducer decides per block and per frame
- * whether the scene moved, and the HAL can read those decisions
- * (isp_read_motion_map). This thread reads the map once per sub-stream frame
+ * On the T31 the ISP's 3D noise reducer counts, per block, the frames since it
+ * last moved, and the HAL can read those counts (isp_read_motion_map). This
+ * thread reads the map once per sub-stream frame
  * (the stream1 encoder thread bumps motion_map_seq), groups the moving blocks
  * into boxes (rvd_motion_map.c) and publishes them for the motion-map-*
  * control commands. It runs beside whatever [motion] algorithm is configured.
  *
  * [motion_map]
  *   enabled = false
- *   threshold = 128   block value below which a block is moving (1-256)
- *   min_blocks = 2    smaller components are not boxed
+ *   threshold = 8     a block is moving if it moved within this many frames
+ *                     (1-15; 1 = this frame only, more keeps a longer trail)
+ *   min_blocks = 4    smaller components are not boxed
  *   gap = 1           static blocks bridged when grouping (0-4)
  *   hold_ms = 2000    motion stays true this long after the last box
  *   delay_ms = 24     read this long after the frame clock (0-199): the ISP
  *                     writes the map in a ~10 ms burst; 24 ms lands between
  *                     bursts on a T31 at 25 fps (0.4 % torn reads vs 25 % at 0)
+ *   settle_ms = 700   report nothing for this long after the block size
+ *                     changed (0-5000): it changes with gain, when the light
+ *                     does, and nearly every block reads as moving then
  */
 
 #include <errno.h>
@@ -48,11 +52,12 @@ int rvd_motion_map_init(rvd_state_t *st)
 		return RSS_ERR;
 	}
 	rvd_mm_params_t *p = &st->mm.params;
-	p->threshold = clampi(cfg, "threshold", 128, 1, 256);
-	p->min_blocks = clampi(cfg, "min_blocks", 2, 1, RVD_MM_MAX_CELLS);
+	p->threshold = clampi(cfg, "threshold", 8, 1, RVD_MM_STILL);
+	p->min_blocks = clampi(cfg, "min_blocks", 4, 1, RVD_MM_MAX_CELLS);
 	p->gap = clampi(cfg, "gap", 1, 0, 4);
 	st->mm.hold_ms = clampi(cfg, "hold_ms", 2000, 0, 600000);
 	st->mm.delay_ms = clampi(cfg, "delay_ms", 24, 0, 199);
+	st->mm.settle_ms = clampi(cfg, "settle_ms", 700, 0, 5000);
 	pthread_mutex_init(&st->mm.lock, NULL);
 	atomic_store(&st->mm.active, true);
 	return RSS_OK;
@@ -75,14 +80,15 @@ void *rvd_motion_map_thread(void *arg)
 		atomic_store(&st->mm.active, false);
 		return NULL;
 	}
-	int n = info.cols * info.rows;
+	/* room for the finest grid, 16x16 px blocks */
+	int n = ((info.frame_w + 15) / 16) * ((info.frame_h + 15) / 16);
 	if (n <= 0 || n > RVD_MM_MAX_CELLS) {
-		RSS_ERROR("motion_map: bad geometry %dx%d", info.cols, info.rows);
+		RSS_ERROR("motion_map: frame %dx%d is too large", info.frame_w, info.frame_h);
 		atomic_store(&st->mm.active, false);
 		return NULL;
 	}
 	uint8_t *cur = calloc(1, (size_t)n);
-	uint8_t *pub = calloc(1, (size_t)n);
+	uint8_t *pub = malloc((size_t)n);
 	uint16_t *label = calloc((size_t)n, sizeof(uint16_t));
 	uint16_t *queue = calloc((size_t)n, sizeof(uint16_t));
 	if (!cur || !pub || !label || !queue) {
@@ -93,6 +99,7 @@ void *rvd_motion_map_thread(void *arg)
 		atomic_store(&st->mm.active, false);
 		return NULL;
 	}
+	memset(pub, RVD_MM_STILL, (size_t)n);
 	pthread_mutex_lock(&st->mm.lock);
 	st->mm.info = info;
 	st->mm.map = pub;
@@ -103,6 +110,7 @@ void *rvd_motion_map_thread(void *arg)
 
 	unsigned seq_seen = atomic_load(&st->mm.frame_seq);
 	int64_t due = 0, last_read = rss_timestamp_us();
+	int64_t settled = last_read + (int64_t)st->mm.settle_ms * 1000;
 	while (rss_running(st->running) && atomic_load(&st->mm.active)) {
 		usleep(2000);
 		int64_t now = rss_timestamp_us();
@@ -120,13 +128,30 @@ void *rvd_motion_map_thread(void *arg)
 
 		struct timespec c0, c1;
 		clock_gettime(CLOCK_THREAD_CPUTIME_ID, &c0);
-		if (RSS_HAL_CALL(st->ops, isp_read_motion_map, st->hal_ctx, cur, n) != n)
+		rss_isp_motion_map_info_t in;
+		int got = RSS_HAL_CALL(st->ops, isp_read_motion_map, st->hal_ctx, cur, n, &in);
+		if (got <= 0)
 			continue;
+		bool regrid = in.cols != info.cols || in.rows != info.rows;
+		if (regrid) {
+			RSS_DEBUG("motion_map: now %dx%d blocks of %dx%d px", in.cols, in.rows,
+				  in.block_w, in.block_h);
+			settled = now + (int64_t)st->mm.settle_ms * 1000;
+			info = in;
+		}
 		pthread_mutex_lock(&st->mm.lock);
 		st->mm.reads++;
-		if (memcmp(cur, pub, (size_t)n) != 0) {
-			memcpy(pub, cur, (size_t)n);
+		st->mm.settling = now < settled;
+		if (st->mm.settling)
+			memset(cur, RVD_MM_STILL, (size_t)got);
+		if (regrid || memcmp(cur, pub, (size_t)got) != 0) {
+			memcpy(pub, cur, (size_t)got);
+			st->mm.info = info;
 			rvd_mm_params_t p = st->mm.params;
+			p.block_w = info.block_w;
+			p.block_h = info.block_h;
+			p.frame_w = info.frame_w;
+			p.frame_h = info.frame_h;
 			p.out_w = st->streams[1].enc_cfg.width;
 			p.out_h = st->streams[1].enc_cfg.height;
 			st->mm.count =

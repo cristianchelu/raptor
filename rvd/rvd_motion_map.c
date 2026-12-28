@@ -6,13 +6,20 @@
 
 #include "rvd_motion_map.h"
 
+/* a block edge in output pixels, held to the frame */
+static int edge(int block, int block_px, int frame_px, int out_px)
+{
+	int e = block * block_px;
+	return (e < frame_px ? e : frame_px) * out_px / frame_px;
+}
+
 int rvd_motion_map_boxes(const uint8_t *map, int cols, int rows, const rvd_mm_params_t *p,
 			 rvd_mm_box_t *boxes, int *moving, uint16_t *label, uint16_t *queue)
 {
 	int n = cols * rows;
 	int count = 0, next = 0, rad = p->gap + 1;
 	*moving = 0;
-	if (cols <= 0 || rows <= 0 || n > RVD_MM_MAX_CELLS)
+	if (cols <= 0 || rows <= 0 || n > RVD_MM_MAX_CELLS || p->frame_w <= 0 || p->frame_h <= 0)
 		return 0;
 	memset(label, 0, sizeof(*label) * (size_t)n);
 
@@ -68,10 +75,10 @@ int rvd_motion_map_boxes(const uint8_t *map, int cols, int rows, const rvd_mm_pa
 			slot = small;
 		}
 		boxes[slot].blocks = sz;
-		boxes[slot].x0 = c0 * p->out_w / cols;
-		boxes[slot].y0 = r0 * p->out_h / rows;
-		boxes[slot].x1 = (c1 + 1) * p->out_w / cols - 1;
-		boxes[slot].y1 = (r1 + 1) * p->out_h / rows - 1;
+		boxes[slot].x0 = edge(c0, p->block_w, p->frame_w, p->out_w);
+		boxes[slot].y0 = edge(r0, p->block_h, p->frame_h, p->out_h);
+		boxes[slot].x1 = edge(c1 + 1, p->block_w, p->frame_w, p->out_w) - 1;
+		boxes[slot].y1 = edge(r1 + 1, p->block_h, p->frame_h, p->out_h) - 1;
 	}
 
 	/* a box inside a bigger one is a fragment of the same object */

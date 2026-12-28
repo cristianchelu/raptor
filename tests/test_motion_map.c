@@ -7,17 +7,18 @@
 #include "greatest.h"
 #include "../rvd/rvd_motion_map.h"
 
-#define C 72
+#define C 144
 #define R 81
 
 static uint8_t map[C * R];
 static uint16_t lab[C * R], que[C * R];
 static const rvd_mm_params_t P = {
-	.threshold = 128, .min_blocks = 2, .gap = 1, .out_w = 640, .out_h = 360};
+	.threshold = 8, .min_blocks = 2, .gap = 1, .block_w = 16, .block_h = 16,
+	.frame_w = 2304, .frame_h = 1296, .out_w = 640, .out_h = 360};
 
 static void still(void)
 {
-	memset(map, 255, sizeof(map));
+	memset(map, RVD_MM_STILL, sizeof(map));
 }
 
 static void blob(int x0, int y0, int x1, int y1, uint8_t v)
@@ -53,14 +54,33 @@ TEST one_blob_is_one_box_in_output_pixels(void)
 	PASS();
 }
 
+TEST a_coarse_grid_past_the_frame_is_held_to_it(void)
+{
+	/* the night grid: 72x41 blocks of 32x32 px, 1312 rows of pixels for 1296 */
+	rvd_mm_box_t b[RVD_MM_MAX_BOXES];
+	rvd_mm_params_t p = P;
+	int moving;
+	p.block_w = p.block_h = 32;
+	memset(map, RVD_MM_STILL, sizeof(map));
+	for (int y = 20; y < 41; y++)
+		for (int x = 36; x < 72; x++)
+			map[y * 72 + x] = 0;
+	ASSERT_EQ(1, rvd_motion_map_boxes(map, 72, 41, &p, b, &moving, lab, que));
+	ASSERT_EQ(320, b[0].x0);
+	ASSERT_EQ(639, b[0].x1);
+	ASSERT_EQ(640 * 360 / 1296, b[0].y0);
+	ASSERT_EQ(359, b[0].y1);
+	PASS();
+}
+
 TEST the_threshold_decides_moving(void)
 {
 	rvd_mm_box_t b[RVD_MM_MAX_BOXES];
 	int moving;
 	still();
-	blob(0, 0, 3, 3, 128); /* not below 128 */
+	blob(0, 0, 3, 3, 8); /* moved 8 frames ago: not within 8 */
 	ASSERT_EQ(0, rvd_motion_map_boxes(map, C, R, &P, b, &moving, lab, que));
-	blob(0, 0, 3, 3, 127);
+	blob(0, 0, 3, 3, 7);
 	ASSERT_EQ(1, rvd_motion_map_boxes(map, C, R, &P, b, &moving, lab, que));
 	PASS();
 }
@@ -130,21 +150,21 @@ TEST the_mask_is_base64_of_row_padded_bits(void)
 {
 	uint8_t m[10 * 2];
 	char out[64];
-	memset(m, 255, sizeof(m));
+	memset(m, RVD_MM_STILL, sizeof(m));
 	m[0] = 0;      /* row 0, col 0 */
 	m[10 + 9] = 0; /* row 1, col 9 */
 	/* rows of 10 bits -> 2 bytes each: 80 00 | 00 40 -> base64 "gAAAQA==" */
-	ASSERT_EQ(8, rvd_motion_map_mask_b64(m, 10, 2, 128, out, sizeof(out)));
+	ASSERT_EQ(8, rvd_motion_map_mask_b64(m, 10, 2, 8, out, sizeof(out)));
 	ASSERT_STR_EQ("gAAAQA==", out);
-	ASSERT_EQ(-1, rvd_motion_map_mask_b64(m, 10, 2, 128, out, 8));
+	ASSERT_EQ(-1, rvd_motion_map_mask_b64(m, 10, 2, 8, out, 8));
 	PASS();
 }
 
 TEST a_full_size_mask_fits_a_raptorctl_reply(void)
 {
-	char out[1024];
+	char out[2048];
 	still();
-	ASSERT_EQ(972, rvd_motion_map_mask_b64(map, C, R, 128, out, sizeof(out)));
+	ASSERT_EQ(1944, rvd_motion_map_mask_b64(map, C, R, 8, out, sizeof(out)));
 	PASS();
 }
 
@@ -152,6 +172,7 @@ SUITE(motion_map_suite)
 {
 	RUN_TEST(a_still_map_has_no_boxes);
 	RUN_TEST(one_blob_is_one_box_in_output_pixels);
+	RUN_TEST(a_coarse_grid_past_the_frame_is_held_to_it);
 	RUN_TEST(the_threshold_decides_moving);
 	RUN_TEST(a_one_block_gap_is_bridged_and_gap_zero_is_not);
 	RUN_TEST(lone_blocks_count_as_moving_but_are_not_boxed);

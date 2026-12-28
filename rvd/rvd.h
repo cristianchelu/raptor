@@ -226,14 +226,14 @@ struct rvd_state {
 		pthread_t tid;
 		_Atomic bool active;
 		_Atomic unsigned frame_seq; /* bumped per stream1 frame: the read clock */
-		int hold_ms, delay_ms;
+		int hold_ms, delay_ms, settle_ms;
 		pthread_mutex_t lock; /* protects everything below */
 		rvd_mm_params_t params;
 		rss_isp_motion_map_info_t info;
 		uint8_t *map; /* last map read, info.cols * info.rows; NULL until running */
 		rvd_mm_box_t box[RVD_MM_MAX_BOXES];
 		int count, moving, out_w, out_h;
-		bool motion;
+		bool motion, settling;
 		int64_t update_ts, motion_ts;
 		unsigned reads, updates; /* since the last motion-map-stats */
 		int64_t busy_us, stats_ts;

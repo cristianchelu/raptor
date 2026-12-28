@@ -1357,7 +1357,7 @@ static int handle_isp_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st
 
 /* motion-map-status: motion, boxes (stream1 pixels) and the moving-block mask
  * (base64, rvd_motion_map_mask_b64) -- small enough for raptorctl.
- * motion-map: the same plus the raw map as hex (one byte per block).
+ * motion-map: the same plus the counts, one hex digit per block.
  * motion-map-set: threshold / min_blocks / gap / delay_ms at runtime.
  * motion-map-stats: reads, map changes and thread CPU since the last call. */
 static int handle_motion_map_cmd(const char *cmd, const char *cmd_json, rvd_state_t *st, char *resp,
@@ -1374,7 +1374,8 @@ static int handle_motion_map_cmd(const char *cmd, const char *cmd_json, rvd_stat
 
 	if (strcmp(cmd, "motion-map-set") == 0 || strcmp(cmd, "motion-map-stats") == 0) {
 		int v;
-		if (rss_json_get_int(cmd_json, "threshold", &v) == 0 && v >= 1 && v <= 256)
+		if (rss_json_get_int(cmd_json, "threshold", &v) == 0 && v >= 1 &&
+		    v <= RVD_MM_STILL)
 			st->mm.params.threshold = v;
 		if (rss_json_get_int(cmd_json, "min_blocks", &v) == 0 && v >= 1)
 			st->mm.params.min_blocks = v;
@@ -1404,6 +1405,11 @@ static int handle_motion_map_cmd(const char *cmd, const char *cmd_json, rvd_stat
 		cJSON_AddNumberToObject(r, "timestamp", (double)st->mm.update_ts);
 		cJSON_AddNumberToObject(r, "cols", in.cols);
 		cJSON_AddNumberToObject(r, "rows", in.rows);
+		cJSON_AddNumberToObject(r, "block_w", in.block_w);
+		cJSON_AddNumberToObject(r, "block_h", in.block_h);
+		cJSON_AddNumberToObject(r, "frame_w", in.frame_w);
+		cJSON_AddNumberToObject(r, "frame_h", in.frame_h);
+		cJSON_AddBoolToObject(r, "settling", st->mm.settling);
 		cJSON_AddNumberToObject(r, "w", st->mm.out_w);
 		cJSON_AddNumberToObject(r, "h", st->mm.out_h);
 		cJSON *arr = cJSON_AddArrayToObject(r, "boxes");
@@ -1424,14 +1430,12 @@ static int handle_motion_map_cmd(const char *cmd, const char *cmd_json, rvd_stat
 						    sizeof(mask)) > 0)
 				cJSON_AddStringToObject(r, "mask", mask);
 			if (cmd[10] == '\0') {
-				char *hex = malloc((size_t)n * 2 + 1);
+				char *hex = malloc((size_t)n + 1);
 				if (hex) {
 					static const char hx[] = "0123456789abcdef";
-					for (int i = 0; i < n; i++) {
-						hex[2 * i] = hx[st->mm.map[i] >> 4];
-						hex[2 * i + 1] = hx[st->mm.map[i] & 15];
-					}
-					hex[2 * n] = '\0';
+					for (int i = 0; i < n; i++)
+						hex[i] = hx[st->mm.map[i] & 15];
+					hex[n] = '\0';
 					cJSON_AddStringToObject(r, "map", hex);
 					free(hex);
 				}
